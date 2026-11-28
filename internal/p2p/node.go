@@ -63,12 +63,15 @@ type Config struct {
 	// MaxPeers bounds content connections, from 8 to 128 (default 64).
 	// Relay candidates require additional room for routing and direct dials.
 	MaxPeers int
-	// RoutingRecords bounds cached blob/provider pairs, from 64 to 1048576
+	// RoutingRecords bounds retained blob/provider pairs, from 64 to 1048576
 	// (default 32768). Payload storage is additionally bounded to 256 times this.
 	RoutingRecords int
 	// RoutingRecordsPerPeer bounds records from one provider, from 1 to
 	// RoutingRecords. Zero defaults to min(16384, RoutingRecords).
 	RoutingRecordsPerPeer int
+	// RoutingPath enables persistent provider metadata at this database path.
+	// Empty selects the bounded in-memory store.
+	RoutingPath string
 	// Tests can drive maintenance without real renewal intervals. Production
 	// callers outside this package use the bounded defaults.
 	announcements         AnnouncerOptions

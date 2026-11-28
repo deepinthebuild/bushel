@@ -92,9 +92,9 @@ the default chunk-file capacity (20 GiB); its mapping and index files add
 overhead and configured backend caches are additional. Use `-storage-config`
 for Buildbarn's full JSON/Jsonnet CAS configuration.
 
-The routing index defaults to 32,768 blob/provider pairs, at most 16,384 from
-one provider. `-routing-records` and `-routing-records-per-peer` tune this RAM
-budget independently of CAS disk capacity. Saturation evicts old hints and can
+The persistent routing index defaults to 32,768 blob/provider pairs, at most
+16,384 from one provider. `-routing-records` and `-routing-records-per-peer` tune
+index capacity independently of CAS disk capacity. Saturation evicts old hints and can
 reduce lookup coverage. The daemon reports announcement progress and warns
 about capacity evictions or scans that risk provider-record expiry.
 

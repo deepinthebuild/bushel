@@ -15,6 +15,7 @@ go_library(
         "node.go",
         "relay_bitswap.go",
         "routing.go",
+        "routing_disk.go",
         "routing_store.go",
         "seed.go",
         "seed_admission.go",
@@ -62,6 +63,7 @@ go_library(
         "@com_github_multiformats_go_multiaddr//net",
         "@com_github_multiformats_go_multihash//:go-multihash",
         "@com_github_multiformats_go_multihash//core",
+        "@org_modernc_sqlite//:sqlite",
     ],
 )
 
@@ -79,6 +81,10 @@ go_test(
         "nat_test.go",
         "node_test.go",
         "routing_capacity_test.go",
+        "routing_disk_test.go",
+        "routing_process_linux_test.go",
+        "routing_process_other_test.go",
+        "routing_process_windows_test.go",
         "routing_store_test.go",
         "routing_test.go",
         "seed_admission_test.go",
@@ -126,5 +132,10 @@ go_test(
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//status",
         "@org_golang_google_protobuf//proto",
-    ],
+    ] + select({
+        "@rules_go//go/platform:windows": [
+            "@org_golang_x_sys//windows",
+        ],
+        "//conditions:default": [],
+    }),
 )

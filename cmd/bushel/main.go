@@ -69,8 +69,8 @@ func parse(args []string) (config, error) {
 	fs.StringVar(&c.storageConfig, "storage-config", "", "Buildbarn ContentAddressableStorageConfiguration JSON/Jsonnet (default: local persistent files)")
 	fs.Int64Var(&c.localStorage, "local-storage-bytes", 20<<30, "chunk file capacity for the default Buildbarn backend")
 	fs.DurationVar(&c.timeout, "request-timeout", 30*time.Second, "maximum peer request duration")
-	fs.IntVar(&c.routingRecords, "routing-records", 32768, "maximum cached blob-provider pairs")
-	fs.IntVar(&c.routingPerPeer, "routing-records-per-peer", 0, "maximum cached pairs per provider (0: up to 16384 within total limit)")
+	fs.IntVar(&c.routingRecords, "routing-records", 32768, "maximum retained blob-provider pairs")
+	fs.IntVar(&c.routingPerPeer, "routing-records-per-peer", 0, "maximum retained pairs per provider (0: up to 16384 within total limit)")
 	var policy string
 	fs.StringVar(&policy, "federation-publish", "off", "publication classes: off, external, all, or comma-separated external,main,apparent,unknown")
 	fs.BoolVar(&c.acceptSeeds, "federation-accept", false, "accept bounded unsolicited blob offers from Bushel peers")
@@ -295,6 +295,7 @@ func serve(ctx context.Context, c config, store *cas.Store) error {
 	network, err := p2p.New(ctx, p2p.Config{Store: store, PrivateKey: key, Listen: c.listen, Peers: peers, Bootstrap: bootstrap, Discovery: c.discovery, RequestTimeout: c.timeout, MaxPeers: 64,
 		Relays: relays, RelayService: c.relayService, NATPortMap: c.natPortMap, Reachability: c.reachability,
 		RoutingRecords: c.routingRecords, RoutingRecordsPerPeer: c.routingPerPeer,
+		RoutingPath: filepath.Join(c.data, "provider-index.sqlite"),
 		AcceptSeeds: c.acceptSeeds, SeedMaxBlobBytes: c.seedMaxBlob, SeedBytesPerHour: c.receiveBytes})
 	if err != nil {
 		return err

@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -82,11 +83,18 @@ func routingPeerstore() (peerstore.Peerstore, error) {
 }
 
 func (n *Node) initRouting(cfg Config) error {
-	store, err := newRoutingStore(routingStoreLimits{
+	limits := routingStoreLimits{
 		MaxRecords: cfg.RoutingRecords, MaxBytes: cfg.RoutingRecords * 256, MaxKeyBytes: 256, MaxValueBytes: 16,
 		MaxProvidersPerKey: 16, MaxKeysPerProvider: cfg.RoutingRecordsPerPeer, MaxBatchRecords: 320,
 		MaxPendingRecords: 640, MaxPendingBytes: 256 << 10, MaxSnapshots: 4,
-	})
+	}
+	var store *routingStore
+	var err error
+	if cfg.RoutingPath != "" {
+		store, err = openDiskRoutingStore(cfg.RoutingPath, limits)
+	} else {
+		store, err = newRoutingStore(limits)
+	}
 	if err != nil {
 		return err
 	}
@@ -100,7 +108,12 @@ func (n *Node) initRouting(cfg Config) error {
 		dht.RoutingTablePersistence(0),
 		dht.AddressFilter(n.filterAddresses), dht.ProviderDatastore(store),
 		dht.ProviderManagerOpts(records.Cache(noProviderCache{}), records.ProvideValidity(providerLifetime),
-			records.ProviderAddrTTL(providerLifetime), records.CleanupInterval(15*time.Minute))}
+			records.ProviderAddrTTL(providerLifetime), records.CleanupInterval(func() time.Duration {
+				if store.db != nil {
+					return 0
+				}
+				return 15 * time.Minute
+			}()))}
 	if cfg.disableRoutingRefresh {
 		opts = append(opts, dht.DisableAutoRefresh())
 	}
@@ -110,6 +123,24 @@ func (n *Node) initRouting(cfg Config) error {
 	}
 	n.overlay = router
 	n.blobRouter = router
+	if store.db != nil {
+		n.wg.Add(1)
+		go func() {
+			defer n.wg.Done()
+			ticker := time.NewTicker(15 * time.Minute)
+			defer ticker.Stop()
+			for {
+				if err := store.sweepDisk(n.ctx, time.Now()); err != nil && n.ctx.Err() == nil {
+					slog.Error("Provider expiry sweep failed", "error", err)
+				}
+				select {
+				case <-n.ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	}
 	return nil
 }
 
@@ -168,12 +199,13 @@ func (n *Node) startAnnouncements(opts AnnouncerOptions) error {
 	return nil
 }
 
-// RoutingStats describes the bounded, ephemeral provider index. PayloadBytes
-// excludes Go map/list overhead and the separately bounded pending buffers.
+// RoutingStats describes the bounded provider index. PayloadBytes excludes
+// index overhead and separately bounded pending buffers.
 type RoutingStats struct {
-	Records      int
-	PayloadBytes int
-	Evictions    uint64
+	Records        int
+	PayloadBytes   int
+	Evictions      uint64
+	PageFullEvents uint64
 }
 
 // RoutingStats reports index occupancy and capacity evictions since startup.
@@ -182,7 +214,11 @@ func (n *Node) RoutingStats() RoutingStats {
 	s := n.providerData
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return RoutingStats{Records: len(s.records), PayloadBytes: s.bytes, Evictions: s.evictions}
+	count := len(s.records)
+	if s.db != nil {
+		count = s.diskRecords
+	}
+	return RoutingStats{Records: count, PayloadBytes: s.bytes, Evictions: s.evictions, PageFullEvents: s.pageFullEvents}
 }
 
 // AnnouncementStats describes the current announcement task. A task restarted
@@ -197,7 +233,7 @@ func (n *Node) AnnouncementStats() AnnouncerStats {
 func (n *Node) reportRoutingPressure() {
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
-	var previous, previousProbeFailures uint64
+	var previous, previousPageFull, previousProbeFailures uint64
 	for {
 		select {
 		case <-n.ctx.Done():
@@ -208,6 +244,10 @@ func (n *Node) reportRoutingPressure() {
 				slog.Warn("Routing index capacity evicted provider hints", "records", stats.Records,
 					"payload_bytes", stats.PayloadBytes, "evictions", stats.Evictions-previous)
 				previous = stats.Evictions
+			}
+			if stats.PageFullEvents != previousPageFull {
+				slog.Warn("Routing database reached its page limit", "events", stats.PageFullEvents-previousPageFull)
+				previousPageFull = stats.PageFullEvents
 			}
 			if a := n.announcer.Load(); a != nil {
 				progress := a.Stats()
@@ -284,9 +324,6 @@ func (n *Node) lookupRoutedManifests(ctx context.Context, known []peer.ID, d cas
 				}
 				seen[info.ID] = true
 				info.Addrs = n.filterAddresses(info.Addrs)
-				if len(info.Addrs) == 0 {
-					continue
-				}
 				select {
 				case jobs <- info:
 				case <-ctx.Done():
@@ -299,9 +336,20 @@ func (n *Node) lookupRoutedManifests(ctx context.Context, known []peer.ID, d cas
 		workers.Go(func() {
 			for info := range jobs {
 				attempt, stop := context.WithTimeout(ctx, min(n.timeout, maxManifestTime))
+				// Persisted provider IDs outlive the in-memory peerstore. Resolve
+				// addressless referrals through the private routing overlay.
+				if len(info.Addrs) == 0 && n.overlay != nil {
+					resolved, err := n.overlay.FindPeer(attempt, info.ID)
+					if err == nil {
+						info.Addrs = n.filterAddresses(resolved.Addrs)
+					}
+				}
 				// Referrals never acquire the trust granted to explicitly configured
 				// peers. The dial gate rechecks every address, including Identify updates.
-				err := n.connect(attempt, info)
+				err := errors.New("provider has no allowed addresses")
+				if len(info.Addrs) != 0 {
+					err = n.connect(attempt, info)
+				}
 				var manifest cas.Manifest
 				if err == nil {
 					manifest, err = n.manifest(attempt, info.ID, d)

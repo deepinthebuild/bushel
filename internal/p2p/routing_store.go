@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"sync"
@@ -47,19 +48,25 @@ type routingStoreLimits struct {
 // staged copies. Queries return independent snapshots; callers must consume or
 // close them. Cancelling the query context also releases its snapshot.
 type routingStore struct {
-	mu           sync.Mutex
-	limits       routingStoreLimits
-	closed       bool
-	records      map[string]*routingRecord
-	groups       map[string]*list.List
-	providers    map[string]*list.List
-	order        list.List
-	bytes        int
-	evictions    uint64
-	batches      map[*routingBatch]struct{}
-	pendingCount int
-	pendingBytes int
-	snapshots    map[*routingSnapshot]struct{}
+	mu               sync.Mutex
+	db               *sql.DB
+	conn             *sql.Conn
+	fatal            error
+	diskRecords      int
+	beforeDiskCommit func() // test synchronization; called with the store lock held
+	limits           routingStoreLimits
+	closed           bool
+	records          map[string]*routingRecord
+	groups           map[string]*list.List
+	providers        map[string]*list.List
+	order            list.List
+	bytes            int
+	evictions        uint64
+	pageFullEvents   uint64
+	batches          map[*routingBatch]struct{}
+	pendingCount     int
+	pendingBytes     int
+	snapshots        map[*routingSnapshot]struct{}
 }
 
 type routingRecord struct {
@@ -89,6 +96,9 @@ func (s *routingStore) checkLocked(ctx context.Context) error {
 	if s.closed {
 		return errRoutingClosed
 	}
+	if s.fatal != nil {
+		return s.fatal
+	}
 	return nil
 }
 
@@ -116,6 +126,9 @@ func (s *routingStore) Put(ctx context.Context, key ds.Key, value []byte) error 
 	defer s.mu.Unlock()
 	if err := s.checkLocked(ctx); err != nil {
 		return err
+	}
+	if s.db != nil {
+		return s.diskApplyLocked(ctx, []routingChange{{key: key.String(), value: value}})
 	}
 	s.putLocked(strings.Clone(key.String()), bytes.Clone(value))
 	return nil
@@ -193,6 +206,9 @@ func (s *routingStore) Get(ctx context.Context, key ds.Key) ([]byte, error) {
 	if err := s.checkLocked(ctx); err != nil {
 		return nil, err
 	}
+	if s.db != nil {
+		return s.diskGetLocked(ctx, key.String())
+	}
 	if r := s.records[key.String()]; r != nil {
 		return bytes.Clone(r.value), nil
 	}
@@ -208,6 +224,13 @@ func (s *routingStore) Has(ctx context.Context, key ds.Key) (bool, error) {
 	if err := s.checkLocked(ctx); err != nil {
 		return false, err
 	}
+	if s.db != nil {
+		_, err := s.diskGetLocked(ctx, key.String())
+		if errors.Is(err, ds.ErrNotFound) {
+			return false, nil
+		}
+		return err == nil, err
+	}
 	return s.records[key.String()] != nil, nil
 }
 
@@ -219,6 +242,13 @@ func (s *routingStore) GetSize(ctx context.Context, key ds.Key) (int, error) {
 	defer s.mu.Unlock()
 	if err := s.checkLocked(ctx); err != nil {
 		return -1, err
+	}
+	if s.db != nil {
+		value, err := s.diskGetLocked(ctx, key.String())
+		if err != nil {
+			return -1, err
+		}
+		return len(value), nil
 	}
 	if r := s.records[key.String()]; r != nil {
 		return len(r.value), nil
@@ -235,13 +265,17 @@ func (s *routingStore) Delete(ctx context.Context, key ds.Key) error {
 	if err := s.checkLocked(ctx); err != nil {
 		return err
 	}
+	if s.db != nil {
+		return s.diskApplyLocked(ctx, []routingChange{{key: key.String(), remove: true}})
+	}
 	if r := s.records[key.String()]; r != nil {
 		s.removeLocked(r)
 	}
 	return nil
 }
 
-// Sync is a no-op for this intentionally ephemeral provider cache.
+// Sync needs no additional flush: disk transactions commit synchronously.
+// The upstream manager owns its separate pending buffer.
 func (s *routingStore) Sync(ctx context.Context, _ ds.Key) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -260,6 +294,9 @@ func (s *routingStore) Close() error {
 	}
 	for snapshot := range s.snapshots {
 		snapshot.finishLocked()
+	}
+	if s.db != nil {
+		return errors.Join(s.conn.Close(), s.db.Close())
 	}
 	clear(s.records)
 	clear(s.groups)
@@ -357,6 +394,9 @@ func (b *routingBatch) Commit(ctx context.Context) error {
 	if err := b.checkLocked(ctx); err != nil {
 		return err
 	}
+	if s.db != nil {
+		return s.diskApplyLocked(ctx, b.changes)
+	}
 	for _, change := range b.changes {
 		if change.remove {
 			if r := s.records[change.key]; r != nil {
@@ -404,6 +444,9 @@ func (s *routingStore) Query(ctx context.Context, q dsq.Query) (dsq.Results, err
 	if len(s.snapshots) >= s.limits.MaxSnapshots {
 		s.mu.Unlock()
 		return nil, errRoutingLimit
+	}
+	if s.db != nil {
+		return s.diskQueryLocked(ctx, q)
 	}
 	// A prefix is a namespace, not a byte prefix. The common provider lookup
 	// addresses its exact group; /providers/A must not scan /providers/AB.
