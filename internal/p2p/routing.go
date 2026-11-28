@@ -54,10 +54,21 @@ func blobProviderCID(d cas.Digest) (cid.Cid, error) {
 	return routingCID(cas.Sum(data[:]).Hash), nil
 }
 
-func routingBucketSize(maxPeers int) int { return min(8, maxPeers/8) }
+func routingBucketSize(maxPeers, relayCandidates int) int {
+	bucket := min(8, maxPeers/8)
+	if relayCandidates == 0 {
+		return bucket
+	}
+	// AutoRelay can retain protection after a reservation's connection is
+	// lost. Reserve every configured candidate, not only the active pair.
+	// Two protected DHT buckets must leave the unprotected trim allowance
+	// and two slots for crossing direct dials within the global hard cap.
+	available := maxPeers - maxPeers/8 - contentConnectionsPerPeer*relayCandidates - 2
+	return max(0, min(bucket, available/(2*contentConnectionsPerPeer)))
+}
 
 func contentConnectionManager(maxPeers int, options ...connmgr.Option) (*connmgr.BasicConnMgr, error) {
-	// The DHT protects at most two buckets, with up to two connections per
+	// The DHT protects at most two buckets, with up to three connections per
 	// peer. The low watermark excludes protected peers; leave room for new
 	// routes and concurrent transfers even at the minimum connection limit.
 	low, high := max(0, maxPeers/8), max(1, maxPeers*3/4)
@@ -82,8 +93,9 @@ func (n *Node) initRouting(cfg Config) error {
 	n.providerData = store
 	// Explicit bootstrap peers prevent fallback to the public IPFS bootstrap
 	// list. Rendezvous connections also populate this independent routing table.
+	bucketSize := routingBucketSize(n.maxPeers, len(cfg.Relays))
 	opts := []dht.Option{dht.ProtocolPrefix(routingPrefix), dht.Mode(dht.ModeServer), dht.DisableValues(),
-		dht.BootstrapPeers(cfg.Peers...), dht.BucketSize(routingBucketSize(n.maxPeers)), dht.Concurrency(3), dht.Resiliency(min(2, routingBucketSize(n.maxPeers))),
+		dht.BootstrapPeers(cfg.Peers...), dht.BucketSize(bucketSize), dht.Concurrency(3), dht.Resiliency(min(2, bucketSize)),
 		dht.LookupCheckConcurrency(2), dht.RoutingTableRefreshQueryTimeout(10 * time.Second), dht.RoutingTableRefreshPeriod(5 * time.Minute),
 		dht.RoutingTablePersistence(0),
 		dht.AddressFilter(n.filterAddresses), dht.ProviderDatastore(store),

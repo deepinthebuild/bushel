@@ -71,7 +71,8 @@ func (n *Node) Offer(ctx context.Context, id peer.ID, d cas.Digest) (bool, error
 		return false, context.Canceled
 	}
 	defer n.wg.Done()
-	if id == n.ID() || n.host.Network().Connectedness(id) != network.Connected {
+	connected := n.host.Network().Connectedness(id)
+	if id == n.ID() || (connected != network.Connected && connected != network.Limited) {
 		return false, nil
 	}
 	if supported, err := n.host.Peerstore().SupportsProtocols(id, SeedOfferProtocol); err != nil || len(supported) == 0 {

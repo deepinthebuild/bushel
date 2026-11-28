@@ -7,7 +7,6 @@ import (
 	"github.com/deepinthebuild/bushel/internal/cas"
 	bsmessage "github.com/ipfs/boxo/bitswap/message"
 	bspb "github.com/ipfs/boxo/bitswap/message/pb"
-	"github.com/ipfs/boxo/bitswap/network/bsnet"
 	bsserver "github.com/ipfs/boxo/bitswap/server"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
@@ -30,7 +29,7 @@ type seedWindow struct {
 func (n *Node) initSeeds(cfg Config, limits seedLimits) {
 	s := &seedService{node: n, controls: make(chan struct{}, seedControls), outgoing: make(chan struct{}, seedConcurrency),
 		admission: seedAdmission{limits: limits}, pending: make(map[*seedWindow]struct{}, seedConcurrency)}
-	s.network = bsnet.NewFromIpfsHost(n.host, bsnet.Prefix(seedBitswapPrefix), bsnet.SupportedProtocols([]protocol.ID{bsnet.ProtocolBitswap}))
+	s.network = newBitswapNetwork(n.host, seedBitswapPrefix)
 	responses := &seedResponseNetwork{BitSwapNetwork: s.network, service: s, send: s.send}
 	s.server = bsserver.New(n.ctx, responses, seedReadStore{readStore{store: n.store, timeout: n.timeout}},
 		bsserver.EngineBlockstoreWorkerCount(2), bsserver.EngineTaskWorkerCount(2), bsserver.TaskWorkerCount(2),

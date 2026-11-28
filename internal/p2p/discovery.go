@@ -85,7 +85,7 @@ func (n *Node) initDiscovery(cfg Config) error {
 	// through rendezvousRouter and serves no inbound DHT requests.
 	router, err := dht.New(n.discovery, dht.Mode(dht.ModeClient), dht.DisableAutoRefresh(),
 		dht.BootstrapPeers(bootstrap...), dht.QueryFilter(dht.PublicQueryFilter), dht.RoutingTableFilter(dht.PublicRoutingTableFilter),
-		dht.AddressFilter(publicAddresses))
+		dht.AddressFilter(contentAddresses))
 	if err != nil {
 		return err
 	}
@@ -106,7 +106,7 @@ func (n *Node) discover(bootstrap []peer.AddrInfo, nextProvide *time.Time) {
 			}
 		}
 	}
-	if time.Now().After(*nextProvide) && len(publicAddresses(n.host.Addrs())) != 0 {
+	if time.Now().After(*nextProvide) && len(contentAddresses(n.host.Addrs())) != 0 {
 		// Failed announcements back off for at least 15 minutes; successful
 		// announcements renew every 12 hours, independently of blob activity.
 		*nextProvide = time.Now().Add(15 * time.Minute)
@@ -117,7 +117,7 @@ func (n *Node) discover(bootstrap []peer.AddrInfo, nextProvide *time.Time) {
 	if len(n.host.Network().Peers()) >= n.maxPeers {
 		return
 	}
-	n.findPeers(ctx, publicAddresses)
+	n.findPeers(ctx, contentAddresses)
 }
 
 func (n *Node) findPeers(ctx context.Context, filter func([]ma.Multiaddr) []ma.Multiaddr) {

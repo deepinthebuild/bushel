@@ -93,7 +93,7 @@ these only to understand the existing store's scaling, and measure a realistic
 workload on the target deployment before setting limits.
 
 All nodes serve the application DHT. Serving discovered clients requires a
-reachable public TCP address; automatic NAT relaying remains separate work.
+reachable public TCP address or a configured relay; see [NAT traversal](nat.md).
 Partitions, unreachable providers and adversarial routing can prevent lookup.
 The upstream DHT censorship advisory applies to this overlay as well as public
 bootstrap discovery; digest verification protects retrieved bytes, not availability.

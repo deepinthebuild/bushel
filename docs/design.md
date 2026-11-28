@@ -6,6 +6,8 @@
   writes; publish an announcement catalog entry after chunks and mapping succeed.
 - Network: Boxo Bitswap for chunks. A separate libp2p lookup protocol resolves
   Bazel digest/size pairs to manifests; these mappings are untrusted hints.
+- NAT: AutoNAT and DCUtR on the content host, explicit circuit-v2 relay
+  candidates, and an opt-in bounded relay service. See [NAT traversal](nat.md).
 - Discovery: public IPFS DHT in client mode, one fixed Bushel rendezvous CID.
   Never publish or query blob/chunk provider records on that DHT. Bitswap uses
   only Bushel peers, isolated from public bootstrap connections.
@@ -19,9 +21,9 @@
   Linux, amd64 and arm64.
 
 Routing reaches beyond connected peers, but partitions, stale records, index
-saturation and adversarial routing can still cause misses. Durable replication,
-NAT relay service and private artifact confidentiality remain outside
-this implementation. Only publish artifacts suitable for peers.
+saturation and adversarial routing can still cause misses. Durable replication and
+private artifact confidentiality remain outside this implementation. Only publish
+artifacts suitable for peers.
 Action-cache entries cannot be authenticated by their action digest and are
 outside the initial CAS scope.
 

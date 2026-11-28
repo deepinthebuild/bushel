@@ -27,11 +27,10 @@ var transitionPrefixes = []netip.Prefix{
 // Public discovery accepts only literal, publicly routable TCP endpoints.
 // Filtering again at dial time prevents identify updates from bypassing it.
 func publicAddress(addr ma.Multiaddr) bool {
-	protocols := addr.Protocols()
-	if len(protocols) != 2 || (protocols[0].Code != ma.P_IP4 && protocols[0].Code != ma.P_IP6) || protocols[1].Code != ma.P_TCP {
+	if !tcpAddress(addr) {
 		return false
 	}
-	if protocols[0].Code == ma.P_IP6 {
+	if addr[0].Protocol().Code == ma.P_IP6 {
 		literal, err := addr.ValueForProtocol(ma.P_IP6)
 		if err != nil {
 			return false
@@ -55,6 +54,35 @@ func publicAddress(addr ma.Multiaddr) bool {
 	return manet.IsPublicAddr(addr)
 }
 
+func tcpAddress(addr ma.Multiaddr) bool {
+	return len(addr) == 2 && (addr[0].Protocol().Code == ma.P_IP4 || addr[0].Protocol().Code == ma.P_IP6) &&
+		addr[1].Protocol().Code == ma.P_TCP && addr[1].Value() != "0"
+}
+
+// A circuit has exactly one literal TCP relay endpoint and one authenticated
+// relay identity. AddrInfo carries the destination identity separately.
+func relayAddress(addr ma.Multiaddr) (ma.Multiaddr, peer.ID, bool) {
+	if len(addr) != 4 || !tcpAddress(addr[:2]) || addr[2].Protocol().Code != ma.P_P2P || addr[3].Protocol().Code != ma.P_CIRCUIT || len(addr[2].RawValue()) > 128 {
+		return nil, "", false
+	}
+	id, err := peer.IDFromBytes(addr[2].RawValue())
+	return addr[:2], id, err == nil && id.Validate() == nil
+}
+
+func contentAddresses(addrs []ma.Multiaddr) []ma.Multiaddr {
+	out := make([]ma.Multiaddr, 0, min(len(addrs), 8))
+	for _, addr := range addrs {
+		endpoint, _, relay := relayAddress(addr)
+		if publicAddress(addr) || (relay && publicAddress(endpoint)) {
+			out = append(out, addr)
+			if len(out) == 8 {
+				break
+			}
+		}
+	}
+	return out
+}
+
 func publicAddresses(addrs []ma.Multiaddr) []ma.Multiaddr {
 	out := make([]ma.Multiaddr, 0, min(len(addrs), 8))
 	for _, addr := range addrs {
@@ -71,8 +99,22 @@ func publicAddresses(addrs []ma.Multiaddr) []ma.Multiaddr {
 type dialGate struct {
 	mu      sync.RWMutex
 	trusted map[peer.ID]bool
+	relays  map[peer.ID]map[string]bool
 	max     int
 	filter  func([]ma.Multiaddr) []ma.Multiaddr
+}
+
+func (g *dialGate) trustRelay(info peer.AddrInfo) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.relays == nil {
+		g.relays = make(map[peer.ID]map[string]bool)
+	}
+	endpoints := make(map[string]bool, len(info.Addrs))
+	for _, addr := range info.Addrs {
+		endpoints[string(addr.Bytes())] = true
+	}
+	g.relays[info.ID] = endpoints
 }
 
 func (g *dialGate) trust(id peer.ID) bool {
@@ -87,8 +129,29 @@ func (g *dialGate) trust(id peer.ID) bool {
 
 func (*dialGate) InterceptPeerDial(peer.ID) bool { return true }
 func (g *dialGate) InterceptAddrDial(id peer.ID, addr ma.Multiaddr) bool {
+	if endpoint, relay, ok := relayAddress(addr); ok {
+		// Trust belongs to the relay endpoint's identity, never to the
+		// destination. Referrals cannot substitute arbitrary private endpoints
+		// by naming a trusted relay identity.
+		if relay == id {
+			return false
+		}
+		g.mu.RLock()
+		configured := g.relays[relay][string(endpoint.Bytes())]
+		g.mu.RUnlock()
+		if configured {
+			return true
+		}
+		if g.filter != nil {
+			return len(g.filter([]ma.Multiaddr{endpoint})) != 0
+		}
+		return publicAddress(endpoint)
+	}
+	if _, err := addr.ValueForProtocol(ma.P_CIRCUIT); err == nil {
+		return false
+	}
 	g.mu.RLock()
-	trusted := g.trusted[id]
+	trusted := g.trusted[id] || g.relays[id][string(addr.Bytes())]
 	g.mu.RUnlock()
 	if trusted {
 		return true
@@ -106,8 +169,12 @@ func (*dialGate) InterceptUpgraded(network.Conn) (bool, control.DisconnectReason
 	return true, 0
 }
 
+// Keep the relay connection while simultaneous direct dials may also create
+// an ordinary inbound connection. The system connection cap still applies.
+const contentConnectionsPerPeer = 3
+
 func resourceManager(peers int) (network.ResourceManager, error) {
-	return resourceManagerWithPeerLimit(peers, 2)
+	return resourceManagerWithPeerLimit(peers, contentConnectionsPerPeer)
 }
 
 func resourceManagerWithPeerLimit(peers, perPeer int) (network.ResourceManager, error) {

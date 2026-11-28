@@ -24,6 +24,7 @@ import (
 	"github.com/deepinthebuild/bushel/internal/reapi"
 	"github.com/deepinthebuild/bushel/internal/storage"
 	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 )
@@ -37,8 +38,10 @@ type config struct {
 	data, grpc, instance                 string
 	storageConfig                        string
 	localStorage                         int64
-	listen, peers, bootstrap             values
+	listen, peers, bootstrap, relays     values
 	discovery                            bool
+	relayService, natPortMap             bool
+	reachability                         network.Reachability
 	disk                                 int64
 	timeout                              time.Duration
 	routingRecords, routingPerPeer       int
@@ -56,6 +59,11 @@ func parse(args []string) (config, error) {
 	fs.Var(&c.listen, "p2p-listen", "content listener multiaddress (repeatable)")
 	fs.Var(&c.peers, "peer", "explicit Bushel peer multiaddress including /p2p ID (repeatable)")
 	fs.Var(&c.bootstrap, "bootstrap", "IPFS bootstrap peer multiaddress (repeatable; defaults to library list)")
+	fs.Var(&c.relays, "relay", "explicit Bushel circuit-v2 relay multiaddress (repeatable; at most four)")
+	fs.BoolVar(&c.relayService, "relay-service", false, "offer bounded circuit-v2 relaying when publicly reachable")
+	fs.BoolVar(&c.natPortMap, "nat-port-map", false, "request gateway port mapping with UPnP/NAT-PMP")
+	var reachability string
+	fs.StringVar(&reachability, "reachability", "auto", "content reachability: auto, public, or private")
 	fs.BoolVar(&c.discovery, "discovery", true, "discover peers using the public IPFS rendezvous")
 	fs.Int64Var(&c.disk, "staging-bytes", 20<<30, "upload staging/catalog budget; an equal budget is reserved for verified read scratch")
 	fs.StringVar(&c.storageConfig, "storage-config", "", "Buildbarn ContentAddressableStorageConfiguration JSON/Jsonnet (default: local persistent files)")
@@ -74,6 +82,18 @@ func parse(args []string) (config, error) {
 	}
 	if fs.NArg() != 0 {
 		return c, errors.New("unexpected positional arguments")
+	}
+	switch reachability {
+	case "auto":
+	case "public":
+		c.reachability = network.ReachabilityPublic
+	case "private":
+		c.reachability = network.ReachabilityPrivate
+	default:
+		return c, errors.New("reachability must be auto, public, or private")
+	}
+	if len(c.relays) > 4 {
+		return c, errors.New("at most four relay candidates are allowed")
 	}
 	var policyErr error
 	c.publicationPolicy, policyErr = publication.ParsePolicy(policy)
@@ -268,7 +288,12 @@ func serve(ctx context.Context, c config, store *cas.Store) error {
 	if err != nil {
 		return err
 	}
+	relays, err := peerAddresses(c.relays)
+	if err != nil {
+		return err
+	}
 	network, err := p2p.New(ctx, p2p.Config{Store: store, PrivateKey: key, Listen: c.listen, Peers: peers, Bootstrap: bootstrap, Discovery: c.discovery, RequestTimeout: c.timeout, MaxPeers: 64,
+		Relays: relays, RelayService: c.relayService, NATPortMap: c.natPortMap, Reachability: c.reachability,
 		RoutingRecords: c.routingRecords, RoutingRecordsPerPeer: c.routingPerPeer,
 		AcceptSeeds: c.acceptSeeds, SeedMaxBlobBytes: c.seedMaxBlob, SeedBytesPerHour: c.receiveBytes})
 	if err != nil {

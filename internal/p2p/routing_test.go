@@ -107,71 +107,157 @@ func TestRoutingIndexCapacityConfiguration(t *testing.T) {
 	}
 }
 
-func TestRoutingConnectionSaturationAndRecovery(t *testing.T) {
-	for _, limit := range []int{8, 16, 64, 128} {
-		t.Run(fmt.Sprint(limit), func(t *testing.T) {
-			// Drive trims explicitly, with two connections per peer, including
-			// every peer in the two protected routing buckets.
-			cm, err := contentConnectionManager(limit, connmgr.WithSilencePeriod(time.Hour))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer cm.Close()
-			rm, err := resourceManager(limit)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer rm.Close()
-			var conns []*managedTestConn
-			defer func() {
-				for _, c := range conns {
-					_ = c.CloseWithError(0)
+func TestRelayRoutingBudgetConfiguration(t *testing.T) {
+	store, err := cas.NewStore(t.TempDir(), 64<<20, testBackend())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	key, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for candidates, minimum := range []int{8, 12, 15, 19, 22} {
+		var relays []peer.AddrInfo
+		for i := range candidates {
+			relays = append(relays, peer.AddrInfo{ID: natPeer(byte(i)), Addrs: []ma.Multiaddr{ma.StringCast("/ip4/127.0.0.1/tcp/1")}})
+		}
+		for _, limit := range []int{minimum - 1, minimum, 0} {
+			t.Run(fmt.Sprintf("%d-candidates/%d-connections", candidates, limit), func(t *testing.T) {
+				n, err := newNode(t.Context(), Config{Store: store, PrivateKey: key, MaxPeers: limit, Relays: relays,
+					Reachability: network.ReachabilityPublic, Listen: []string{"/ip4/127.0.0.1/tcp/0"},
+					disableRoutingRefresh: true, disableHolePunch: true}, loopbackRoutingAddresses)
+				if limit == minimum-1 {
+					if err == nil {
+						n.Close()
+						t.Fatal("accepted budget without routing and direct-dial headroom")
+					}
+					return
 				}
-			}()
-			connect := func(i int) *managedTestConn {
-				t.Helper()
-				endpoint := ma.StringCast(fmt.Sprintf("/ip6/2001:db8:%x::1/tcp/1234", i/2+1))
-				scope, err := rm.OpenConnection(network.DirOutbound, true, endpoint)
 				if err != nil {
-					t.Fatalf("connection %d: %v", i, err)
-				}
-				id := providerFixtureID(t, fmt.Sprintf("routing-peer-%d", i/2))
-				if err := scope.SetPeer(id); err != nil {
-					scope.Done()
 					t.Fatal(err)
 				}
-				c := &managedTestConn{id: id, cm: cm, scope: scope}
-				conns = append(conns, c)
-				cm.Notifee().Connected(nil, c)
-				return c
-			}
-			protectedConnections := 4 * routingBucketSize(limit)
-			for i := range limit {
-				c := connect(i)
-				if i < protectedConnections {
-					cm.Protect(c.id, "kbucket")
-				}
-			}
-			if extra, err := rm.OpenConnection(network.DirOutbound, true, ma.StringCast("/ip6/2001:db8:ffff::1/tcp/1234")); err == nil {
-				extra.Done()
-				t.Fatal("hard content connection limit not enforced")
-			}
-			for cycle := range 2 {
-				cm.TrimOpenConns(t.Context())
-				remaining := cm.GetInfo().ConnCount
-				if remaining > limit*3/4 {
-					t.Fatalf("trim left only %d of %d slots free", limit-remaining, limit)
-				}
-				for _, c := range conns[:protectedConnections] {
-					if c.closed.Load() {
-						t.Fatal("trim closed a protected routing connection")
+				defer n.Close()
+				want := 1
+				if limit == 0 {
+					want = 8
+					if candidates >= 3 {
+						want = 7
 					}
 				}
-				for i := range limit - remaining {
-					connect(limit*(cycle+1) + i)
+				if got := n.overlay.BucketSize(); got != want {
+					t.Fatalf("configured routing bucket=%d, want %d", got, want)
 				}
-			}
-		})
+			})
+		}
+	}
+}
+
+func TestRoutingConnectionSaturationAndRecovery(t *testing.T) {
+	for candidates, minimum := range []int{8, 12, 15, 19, 22} {
+		for limit := 8; limit <= 128; limit++ {
+			t.Run(fmt.Sprintf("%d-candidates/%d-connections", candidates, limit), func(t *testing.T) {
+				bucket := routingBucketSize(limit, candidates)
+				if (bucket == 0) != (limit < minimum) {
+					t.Fatalf("routing capacity=%d, minimum=%d", bucket, minimum)
+				}
+				if bucket == 0 {
+					return
+				}
+				// Every configured relay may retain AutoRelay protection after
+				// replacement. Use separate IDs from the two DHT buckets and
+				// fill all three connection slots for each protected identity.
+				cm, err := contentConnectionManager(limit, connmgr.WithSilencePeriod(time.Hour))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cm.Close()
+				rm, err := resourceManager(limit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rm.Close()
+				var conns []*managedTestConn
+				defer func() {
+					for _, c := range conns {
+						_ = c.CloseWithError(0)
+					}
+				}()
+				connect := func(i int) *managedTestConn {
+					t.Helper()
+					endpoint := ma.StringCast(fmt.Sprintf("/ip6/2001:db8:%x::1/tcp/1234", i/3+1))
+					scope, err := rm.OpenConnection(network.DirOutbound, true, endpoint)
+					if err != nil {
+						t.Fatalf("connection %d: %v", i, err)
+					}
+					id := providerFixtureID(t, fmt.Sprintf("routing-peer-%d", i/3))
+					if err := scope.SetPeer(id); err != nil {
+						scope.Done()
+						t.Fatal(err)
+					}
+					c := &managedTestConn{id: id, cm: cm, scope: scope}
+					conns = append(conns, c)
+					cm.Notifee().Connected(nil, c)
+					return c
+				}
+				protectedConnections := 3*candidates + 6*bucket
+				for i := range limit {
+					c := connect(i)
+					if i < 3*candidates {
+						cm.Protect(c.id, "autorelay")
+					} else if i < protectedConnections {
+						cm.Protect(c.id, "kbucket")
+					}
+				}
+				if extra, err := rm.OpenConnection(network.DirOutbound, true, ma.StringCast("/ip6/2001:db8:ffff::1/tcp/1234")); err == nil {
+					extra.Done()
+					t.Fatal("hard content connection limit not enforced")
+				}
+				for cycle := range 2 {
+					cm.TrimOpenConns(t.Context())
+					remaining := cm.GetInfo().ConnCount
+					wantFree := limit / 8
+					if candidates != 0 {
+						wantFree = 2
+					}
+					if limit-remaining < wantFree {
+						t.Fatalf("trim left only %d of %d slots free, want %d", limit-remaining, limit, wantFree)
+					}
+					for _, c := range conns[:protectedConnections] {
+						if c.closed.Load() {
+							t.Fatal("trim closed a protected relay or routing connection")
+						}
+					}
+					if candidates != 0 {
+						// Admit both crossing dials concurrently under the actual
+						// resource manager, before returning these temporary slots.
+						var crossing []network.ConnManagementScope
+						defer func() {
+							for _, scope := range crossing {
+								scope.Done()
+							}
+						}()
+						for _, direction := range []network.Direction{network.DirOutbound, network.DirInbound} {
+							scope, err := rm.OpenConnection(direction, true, ma.StringCast("/ip6/2001:db8:ffff::1/tcp/1234"))
+							if err != nil {
+								t.Fatalf("crossing direct dial: %v", err)
+							}
+							crossing = append(crossing, scope)
+							if err := scope.SetPeer(natPeer(255)); err != nil {
+								t.Fatalf("crossing direct peer: %v", err)
+							}
+						}
+						for _, scope := range crossing {
+							scope.Done()
+						}
+						crossing = nil
+					}
+					for i := range limit - remaining {
+						connect(limit*(cycle+1) + i)
+					}
+				}
+			})
+		}
 	}
 }
 
