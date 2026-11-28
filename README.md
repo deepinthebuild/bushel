@@ -40,7 +40,9 @@ blob-storage component. Interrupted uploads restart at zero, and compression
 and client-side chunk-mapping RPCs are not advertised. Wire formats may change
 incompatibly until the first stable release.
 
-Public discovery and serving new peers require reachable TCP addresses.
+Public discovery and serving new peers use reachable TCP addresses or explicitly
+configured Bushel relays. See [NAT traversal](docs/nat.md) for hole punching,
+bounded relay service, and optional gateway port mapping.
 The upstream [DHT censorship advisory](https://pkg.go.dev/vuln/GO-2024-3218)
 can affect discovery and routing availability; mitigation is tracked in
 [issue #7](https://github.com/deepinthebuild/bushel/issues/7). Explicit peers
@@ -51,9 +53,8 @@ redistribute it.
 
 See [the design](docs/design.md), [wire format](docs/protocol-v1.md), and
 [digest decision](docs/digest-choice.md) for details. Remaining work includes
-[storage performance](https://github.com/deepinthebuild/bushel/issues/3),
-[upload resumption and interoperability](https://github.com/deepinthebuild/bushel/issues/5),
-and [NAT traversal](https://github.com/deepinthebuild/bushel/issues/6).
+[storage performance](https://github.com/deepinthebuild/bushel/issues/3) and
+[upload resumption and interoperability](https://github.com/deepinthebuild/bushel/issues/5).
 
 To run Bushel, install [Bazelisk](https://github.com/bazelbuild/bazelisk#installation)
 as `bazel`. The checkout pins Bazel 9.3.2 and downloads its Go SDK automatically.

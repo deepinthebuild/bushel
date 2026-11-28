@@ -188,7 +188,8 @@ func (m *membershipService) poll(ctx context.Context) {
 		case <-ticker.C:
 		case result := <-results:
 			delete(schedule.inflight, result.id)
-			if result.err == nil && result.result.view != nil && schedule.selected[result.id] && m.node.host.Network().Connectedness(result.id) == network.Connected {
+			connected := m.node.host.Network().Connectedness(result.id)
+			if result.err == nil && result.result.view != nil && schedule.selected[result.id] && (connected == network.Connected || connected == network.Limited) {
 				if result.result.unchanged {
 					m.refresh(result.id, result.result.hash, time.Now())
 				} else {

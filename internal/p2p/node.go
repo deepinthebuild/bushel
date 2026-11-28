@@ -15,7 +15,6 @@ import (
 
 	"github.com/deepinthebuild/bushel/internal/cas"
 	"github.com/ipfs/boxo/bitswap"
-	"github.com/ipfs/boxo/bitswap/network/bsnet"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	"github.com/libp2p/go-libp2p"
@@ -25,6 +24,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	ma "github.com/multiformats/go-multiaddr"
 )
@@ -46,6 +46,14 @@ type Config struct {
 	Peers          []peer.AddrInfo
 	Discovery      bool
 	RequestTimeout time.Duration
+	// Relays are explicit circuit-v2 candidates; at most two of four candidates
+	// receive reservations. They are never public IPFS bootstrap peers.
+	Relays       []peer.AddrInfo
+	RelayService bool
+	NATPortMap   bool
+	// Reachability is auto (the zero value), public, or private. A known-private
+	// deployment can reserve relays without waiting for AutoNAT observations.
+	Reachability network.Reachability
 	// AcceptSeeds explicitly permits receiver-pull replication. Zero byte
 	// limits default to a 256 MiB blob and 1 GiB per rolling hour. The hourly
 	// allowance is process-local and may be at most 1 TiB.
@@ -53,6 +61,7 @@ type Config struct {
 	SeedMaxBlobBytes int64
 	SeedBytesPerHour int64
 	// MaxPeers bounds content connections, from 8 to 128 (default 64).
+	// Relay candidates require additional room for routing and direct dials.
 	MaxPeers int
 	// RoutingRecords bounds cached blob/provider pairs, from 64 to 1048576
 	// (default 32768). Payload storage is additionally bounded to 256 times this.
@@ -65,6 +74,7 @@ type Config struct {
 	announcements         AnnouncerOptions
 	membership            membershipOptions
 	disableRoutingRefresh bool
+	disableHolePunch      bool
 }
 
 type Node struct {
@@ -82,6 +92,7 @@ type Node struct {
 	bitswap         *bitswap.Bitswap
 	seeds           *seedService
 	membership      *membershipService
+	holePunchDone   chan struct{}
 	ctx             context.Context
 	cancel          context.CancelFunc
 	timeout         time.Duration
@@ -96,7 +107,7 @@ type Node struct {
 }
 
 func New(ctx context.Context, cfg Config) (*Node, error) {
-	return newNode(ctx, cfg, publicAddresses)
+	return newNode(ctx, cfg, contentAddresses)
 }
 
 // newNode accepts an address policy so isolated tests can use loopback peers.
@@ -109,11 +120,17 @@ func newNode(ctx context.Context, cfg Config, filter func([]ma.Multiaddr) []ma.M
 	if err != nil {
 		return nil, err
 	}
+	if err := validateNAT(cfg); err != nil {
+		return nil, err
+	}
 	if cfg.MaxPeers == 0 {
 		cfg.MaxPeers = 64
 	}
-	if cfg.MaxPeers < 8 || cfg.MaxPeers > 128 || len(cfg.Peers) > cfg.MaxPeers || len(cfg.Bootstrap) > 16 {
+	if cfg.MaxPeers < 8 || cfg.MaxPeers > 128 || len(cfg.Peers)+len(cfg.Relays) > cfg.MaxPeers || len(cfg.Bootstrap) > 16 {
 		return nil, errors.New("invalid peer limits")
+	}
+	if routingBucketSize(cfg.MaxPeers, len(cfg.Relays)) == 0 {
+		return nil, errors.New("peer limit leaves no routing capacity after reserving relay connections")
 	}
 	if cfg.RoutingRecords == 0 {
 		cfg.RoutingRecords = 32768
@@ -140,6 +157,9 @@ func newNode(ctx context.Context, cfg Config, filter func([]ma.Multiaddr) []ma.M
 	for _, info := range cfg.Peers {
 		n.gate.trust(info.ID)
 	}
+	for _, info := range cfg.Relays {
+		n.gate.trustRelay(info)
+	}
 	defer func() {
 		if err != nil {
 			_ = n.Close()
@@ -161,9 +181,12 @@ func newNode(ctx context.Context, cfg Config, filter func([]ma.Multiaddr) []ma.M
 		return nil, err
 	}
 	n.peerstore = ps
-	n.host, err = libp2p.New(libp2p.Identity(cfg.PrivateKey), libp2p.ListenAddrStrings(cfg.Listen...),
-		libp2p.NoTransports, libp2p.Transport(tcp.NewTCPTransport), libp2p.DisableRelay(),
-		libp2p.Peerstore(ps), libp2p.ConnectionManager(cm), libp2p.ResourceManager(rm), libp2p.ConnectionGater(n.gate), libp2p.UserAgent("bushel/1"))
+	hostOptions := []libp2p.Option{libp2p.Identity(cfg.PrivateKey), libp2p.ListenAddrStrings(cfg.Listen...),
+		libp2p.NoTransports, libp2p.Transport(tcp.NewTCPTransport),
+		libp2p.Peerstore(ps), libp2p.ConnectionManager(cm), libp2p.ResourceManager(rm), libp2p.ConnectionGater(n.gate), libp2p.UserAgent("bushel/1")}
+	var punch *holepunch.Service
+	capturePunch := func(s *holepunch.Service) error { punch = s; return nil }
+	n.host, err = libp2p.New(append(hostOptions, natOptions(cfg, n.gate, capturePunch)...)...)
 	if err != nil {
 		_ = cm.Close()
 		_ = rm.Close()
@@ -171,8 +194,9 @@ func newNode(ctx context.Context, cfg Config, filter func([]ma.Multiaddr) []ma.M
 	}
 	// BasicHost owns and closes the supplied peerstore after construction.
 	n.peerstore = nil
+	n.host = applicationHost{Host: n.host}
 	n.host.SetStreamHandler(ManifestProtocol, n.serveManifest)
-	n.bitswap = bitswap.New(ctx, bsnet.NewFromIpfsHost(n.host, bsnet.Prefix(bitswapPrefix), bsnet.SupportedProtocols([]protocol.ID{bsnet.ProtocolBitswap})),
+	n.bitswap = bitswap.New(ctx, newBitswapNetwork(n.host, bitswapPrefix),
 		noProviders{}, readStore{store: cfg.Store, timeout: cfg.RequestTimeout}, bitswap.EngineBlockstoreWorkerCount(4), bitswap.EngineTaskWorkerCount(4), bitswap.TaskWorkerCount(4),
 		bitswap.MaxOutstandingBytesPerPeer(2<<20), bitswap.MaxQueuedWantlistEntriesPerPeer(256), bitswap.MaxCidSize(sizedChunkCIDSize),
 		bitswap.WithTargetMessageSize(1<<20), bitswap.WithoutDuplicatedBlockStats(),
@@ -188,6 +212,12 @@ func newNode(ctx context.Context, cfg Config, filter func([]ma.Multiaddr) []ma.M
 	}
 	if err := n.initMembership(cfg.membership); err != nil {
 		return nil, err
+	}
+	if err := n.watchReachability(); err != nil {
+		return nil, err
+	}
+	if punch != nil {
+		n.startHolePunchRetries(punch.DirectConnect, time.Second)
 	}
 	if cfg.Discovery || len(cfg.Peers) > 0 {
 		n.wg.Add(1)
@@ -231,6 +261,14 @@ func (n *Node) Close() error {
 		n.closing = true
 		n.cancel()
 		n.mu.Unlock()
+		if n.holePunchDone != nil {
+			// DirectConnect has no context-aware readiness wait. Once its
+			// handler is visible, let initialization finish before closing
+			// the service. Closing only the transport interrupts its active
+			// streams/dials without canceling service initialization.
+			n.closeErr = errors.Join(n.closeErr, n.host.Network().Close())
+			<-n.holePunchDone
+		}
 		if n.router != nil {
 			n.closeErr = errors.Join(n.closeErr, n.router.Close())
 		}
