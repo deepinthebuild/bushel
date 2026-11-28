@@ -40,7 +40,10 @@ gateway. It is off by default. Hole punching is enabled on the content host
 without this flag. Existing inbound relay connections are retried after both peers
 advertise DCUtR support. One retry runs at a time, starts are at least 15 seconds
 apart globally, and per-peer backoff grows from 15 seconds to five minutes.
-Protocol changes and disconnects do not refill the global allowance.
+Protocol changes and disconnects do not refill the global allowance. Shutdown
+closes the transport before the retry worker; a DCUtR attempt already in its
+half-RTT synchronization wait can still take up to about 30 seconds to finish
+under the upstream handshake deadline.
 Neither approach guarantees a direct connection: NAT and
 firewall behavior can require continued relaying. IPv4 and IPv6 TCP listeners
 are supported through `-p2p-listen`; the CLI defaults to IPv4.
@@ -82,10 +85,14 @@ full circuit addresses with the relay configured at both ends.
 
 The portable tests run real IPv4/IPv6 relay reservations and multichunk Bitswap
 transfers and federated writes, exercise relay replacement and direct-connection
-upgrades, and verify cached reads after peers disappear. Property tests cover admission under churn
+upgrades, and verify cached reads after peers disappear. Property tests cover
+admission under churn
 and clock changes; address-policy fuzzing rejects malicious circuit shapes.
-Actual translated-address hole punching additionally needs a NAT topology;
-loopback relay tests do not establish that every NAT supports DCUtR.
+The [Linux namespace test](testing.md) additionally runs actual daemons behind
+two SNAT routers and stateful firewalls. A fresh topology checks a read after a direct
+upgrade and relay shutdown. Rapid restarts can leave stale TCP/NAT state that
+prevents direct upgrades while relay reads still work; see [#35](https://github.com/deepinthebuild/bushel/issues/35).
+This does not establish that every NAT supports DCUtR.
 
 Protocol references: [DCUtR](https://libp2p.io/docs/dcutr/) and
 [circuit relay](https://libp2p.io/docs/circuit-relay/).

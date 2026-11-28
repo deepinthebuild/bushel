@@ -1,0 +1,23 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library")
+
+go_library(
+    name = "nattest_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/deepinthebuild/bushel/internal/nattest",
+    visibility = ["//visibility:private"],
+    deps = [
+        "@com_github_bazelbuild_remote_apis//build/bazel/remote/execution/v2:execution",
+        "@com_github_libp2p_go_libp2p//core/crypto",
+        "@com_github_libp2p_go_libp2p//core/peer",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//credentials/insecure",
+        "@org_golang_google_grpc//status",
+    ],
+)
+
+go_binary(
+    name = "nattest",
+    embed = [":nattest_lib"],
+    visibility = ["//visibility:public"],
+)
