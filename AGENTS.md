@@ -19,6 +19,10 @@ Use Bazelisk to respect `.bazelversion`; `MODULE.bazel` pins the Go SDK and rule
 Windows needs Git Bash available to Bazel (`BAZEL_SH` can select it).
 Run `bazel test --config=race //...` on Linux for concurrency changes.
 
+For reachability or relay changes, also run the Linux namespace scenario in
+[testing](docs/testing.md). It exercises actual daemons through NAT/firewall
+boundaries; the portable loopback tests cover a different network topology.
+
 Use [hermetic-llvm](https://github.com/hermeticbuild/hermetic-llvm) for all
 native C/C++ dependencies and cgo, including race tests. `MODULE.bazel` pins
 and registers its toolchains; host C/C++ toolchain detection is disabled.

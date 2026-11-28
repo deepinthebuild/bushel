@@ -69,6 +69,25 @@ jobs:
             read -r package fuzz <<< "$target"
             bazel run @rules_go//go -- test "./$package" -run='^$' -fuzz="^${fuzz}$" -fuzztime=10s -parallel=2
           done
+  nat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        with:
+          bazelisk-version: '1.30.0'
+          bazelisk-cache: true
+          repository-cache: true
+          disk-cache: nat
+          cache-save: ${{ github.event_name != 'pull_request' }}
+      - name: Exercise real NAT and firewall boundaries
+        run: |
+          mkdir -p data/nat
+          bazel run --script_path=data/nat/daemon //cmd/bushel
+          bazel run //internal/nattest -- -daemon=data/nat/daemon
   cross:
     runs-on: ubuntu-latest
     timeout-minutes: 30
